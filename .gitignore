@@ -1,0 +1,15 @@
+.venv*/
+.deps/
+__pycache__/
+*.py[cod]
+
+# Local data and generated review outputs
+data/
+masks.parquet
+edits/
+exports/
+
+# Local machine/editor noise
+.DS_Store
+.idea/
+.vscode/

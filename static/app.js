@@ -1,0 +1,214 @@
+let state = null;
+let current = { imageIndex: 0, maskIndex: 0 };
+let currentPayload = null;
+
+const el = {
+  datasetSummary: document.getElementById("datasetSummary"),
+  saveButton: document.getElementById("saveButton"),
+  downloadJsonButton: document.getElementById("downloadJsonButton"),
+  exportButton: document.getElementById("exportButton"),
+  prevImageButton: document.getElementById("prevImageButton"),
+  nextImageButton: document.getElementById("nextImageButton"),
+  prevMaskButton: document.getElementById("prevMaskButton"),
+  nextMaskButton: document.getElementById("nextMaskButton"),
+  acceptButton: document.getElementById("acceptButton"),
+  deleteButton: document.getElementById("deleteButton"),
+  photo: document.getElementById("photo"),
+  overlay: document.getElementById("overlay"),
+  missingImage: document.getElementById("missingImage"),
+  imageCounter: document.getElementById("imageCounter"),
+  maskCounter: document.getElementById("maskCounter"),
+  decisionStatus: document.getElementById("decisionStatus"),
+  fileName: document.getElementById("fileName"),
+  imageId: document.getElementById("imageId"),
+  label: document.getElementById("label"),
+  species: document.getElementById("species"),
+  commonName: document.getElementById("commonName"),
+  score: document.getElementById("score"),
+  bbox: document.getElementById("bbox"),
+  rowIndex: document.getElementById("rowIndex"),
+  imageStatus: document.getElementById("imageStatus"),
+  toast: document.getElementById("toast"),
+};
+
+function text(value) {
+  if (value === null || value === undefined || value === "") return "-";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function toast(message) {
+  el.toast.textContent = message;
+  el.toast.style.display = "block";
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => {
+    el.toast.style.display = "none";
+  }, 2400);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!response.ok) {
+    let message = response.statusText;
+    try {
+      const body = await response.json();
+      message = body.detail || message;
+    } catch (_) {
+      // Keep the response status text.
+    }
+    throw new Error(message);
+  }
+  return response.json();
+}
+
+async function loadState() {
+  state = await api("/api/state");
+  current.imageIndex = Number(state.cursor?.image_index || 0);
+  current.maskIndex = Number(state.cursor?.mask_index || 0);
+  renderSummary();
+  await loadMask(current.imageIndex, current.maskIndex);
+}
+
+function renderSummary() {
+  const counts = state.decision_counts;
+  el.datasetSummary.textContent =
+    `${state.images} images, ${state.rows} masks, ` +
+    `${counts.accepted} accepted, ${counts.deleted} deleted, ${counts.undecided} undecided`;
+}
+
+async function loadMask(imageIndex, maskIndex) {
+  const payload = await api(`/api/mask?image_index=${imageIndex}&mask_index=${maskIndex}`);
+  currentPayload = payload;
+  current.imageIndex = payload.image.image_index;
+  current.maskIndex = payload.mask.mask_index;
+  renderPayload(payload);
+}
+
+function renderPayload(payload) {
+  const image = payload.image;
+  const mask = payload.mask;
+  const cacheBust = `t=${Date.now()}`;
+
+  el.photo.style.display = image.image_url ? "block" : "none";
+  if (image.image_url) {
+    el.photo.src = `${image.image_url}?${cacheBust}`;
+  } else {
+    el.photo.removeAttribute("src");
+  }
+  el.overlay.src = `${mask.overlay_url}?${cacheBust}`;
+
+  if (image.image_url) {
+    el.missingImage.style.display = "none";
+    el.missingImage.textContent = "";
+  } else {
+    el.missingImage.style.display = "block";
+    el.missingImage.textContent = image.image_message || "Image unavailable; showing mask only.";
+  }
+
+  el.imageCounter.textContent = `Image ${image.image_index + 1} / ${image.image_count}`;
+  el.maskCounter.textContent = `Mask ${mask.mask_index + 1} / ${image.mask_count}`;
+  el.prevImageButton.disabled = image.image_index <= 0;
+  el.nextImageButton.disabled = image.image_index >= image.image_count - 1;
+  el.prevMaskButton.disabled = mask.mask_index <= 0;
+  el.nextMaskButton.disabled = mask.mask_index >= image.mask_count - 1;
+
+  el.fileName.textContent = text(image.file_name);
+  el.imageId.textContent = text(image.image_id);
+  el.label.textContent = text(mask.label || mask.category || mask.prompt_class);
+  el.species.textContent = text(mask.species);
+  el.commonName.textContent = text(mask.common_name);
+  el.score.textContent = text(mask.mask_score);
+  el.bbox.textContent = text(mask.bbox);
+  el.rowIndex.textContent = text(mask.row_index);
+  el.imageStatus.textContent = image.image_status + (image.image_message ? `: ${image.image_message}` : "");
+
+  renderDecision(mask.decision?.decision);
+}
+
+function renderDecision(decision) {
+  el.decisionStatus.className = "decisionStatus";
+  if (decision === "accepted") {
+    el.decisionStatus.textContent = "Accepted";
+    el.decisionStatus.classList.add("accepted");
+  } else if (decision === "deleted") {
+    el.decisionStatus.textContent = "Deleted";
+    el.decisionStatus.classList.add("deleted");
+  } else {
+    el.decisionStatus.textContent = "Undecided";
+  }
+}
+
+async function moveImage(delta) {
+  const nextImage = current.imageIndex + delta;
+  if (nextImage < 0 || nextImage >= state.images) return;
+  await loadMask(nextImage, 0);
+}
+
+async function moveMask(delta) {
+  if (!currentPayload) return;
+  const nextMask = current.maskIndex + delta;
+  const count = currentPayload.image.mask_count;
+  if (nextMask < 0 || nextMask >= count) return;
+  await loadMask(current.imageIndex, nextMask);
+}
+
+async function setDecision(decision) {
+  if (!currentPayload) return;
+  const entry = await api("/api/decision", {
+    method: "POST",
+    body: JSON.stringify({
+      key: currentPayload.mask.key,
+      decision,
+      image_index: current.imageIndex,
+      mask_index: current.maskIndex,
+    }),
+  });
+  currentPayload.mask.decision = entry;
+  renderDecision(entry.decision);
+  state = await api("/api/state");
+  renderSummary();
+}
+
+async function saveJson() {
+  const result = await api("/api/save", {
+    method: "POST",
+    body: JSON.stringify({
+      image_index: current.imageIndex,
+      mask_index: current.maskIndex,
+    }),
+  });
+  state = result.state;
+  renderSummary();
+  toast(`Saved ${result.path}`);
+}
+
+async function exportParquet() {
+  const result = await api("/api/export", { method: "POST", body: "{}" });
+  toast(`Exported ${result.path}`);
+  window.location.href = "/api/download/parquet";
+}
+
+el.prevImageButton.addEventListener("click", () => moveImage(-1));
+el.nextImageButton.addEventListener("click", () => moveImage(1));
+el.prevMaskButton.addEventListener("click", () => moveMask(-1));
+el.nextMaskButton.addEventListener("click", () => moveMask(1));
+el.acceptButton.addEventListener("click", () => setDecision("accepted"));
+el.deleteButton.addEventListener("click", () => setDecision("deleted"));
+el.saveButton.addEventListener("click", saveJson);
+el.downloadJsonButton.addEventListener("click", () => {
+  window.location.href = "/api/download/json";
+});
+el.exportButton.addEventListener("click", exportParquet);
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowLeft") moveMask(-1);
+  if (event.key === "ArrowRight") moveMask(1);
+});
+
+loadState().catch((error) => {
+  el.datasetSummary.textContent = error.message;
+  toast(error.message);
+});

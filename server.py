@@ -1,0 +1,525 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import posixpath
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from PIL import Image
+
+
+INDEX_COLUMNS = [
+    "image_id",
+    "file_name",
+    "image_width",
+    "image_height",
+    "mask_rle_counts",
+    "mask_rle_height",
+    "mask_rle_width",
+    "mask_score",
+    "bbox",
+    "label",
+    "species",
+    "common_name",
+    "category",
+    "prompt_class",
+]
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+class DecisionRequest(BaseModel):
+    key: str
+    decision: str
+    image_index: int
+    mask_index: int
+
+
+class SaveRequest(BaseModel):
+    image_index: int
+    mask_index: int
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_relpath(path: str | None) -> str:
+    if not path:
+        return ""
+    return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+
+
+def jsonable(value: Any) -> Any:
+    if value is None:
+        return None
+    if hasattr(value, "as_py"):
+        return jsonable(value.as_py())
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    return str(value)
+
+
+def mask_key(record: dict[str, Any]) -> str:
+    payload = {
+        "image_id": record.get("image_id"),
+        "file_name": record.get("file_name"),
+        "mask_rle_counts": record.get("mask_rle_counts"),
+        "bbox": record.get("bbox"),
+        "mask_score": record.get("mask_score"),
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()
+
+
+def decode_coco_counts(counts: str | list[int]) -> list[int]:
+    if isinstance(counts, list):
+        return [int(item) for item in counts]
+
+    values: list[int] = []
+    p = 0
+    counts = counts or ""
+    while p < len(counts):
+        x = 0
+        k = 0
+        more = True
+        while more:
+            c = ord(counts[p]) - 48
+            p += 1
+            x |= (c & 0x1F) << (5 * k)
+            more = (c & 0x20) != 0
+            if not more and (c & 0x10):
+                x |= -1 << (5 * (k + 1))
+            k += 1
+        if len(values) > 2:
+            x += values[-2]
+        values.append(int(x))
+    return values
+
+
+def rle_to_overlay_png(counts: str | list[int], height: int, width: int) -> bytes:
+    decoded = decode_coco_counts(counts)
+    alpha = bytearray(width * height)
+    flat_index = 0
+    foreground = False
+
+    for run_length in decoded:
+        run_length = max(0, int(run_length))
+        if foreground:
+            end = min(flat_index + run_length, width * height)
+            for encoded_index in range(flat_index, end):
+                y = encoded_index % height
+                x = encoded_index // height
+                if x < width:
+                    alpha[y * width + x] = 150
+        flat_index += run_length
+        foreground = not foreground
+
+    mask = Image.frombytes("L", (width, height), bytes(alpha))
+    overlay = Image.new("RGBA", (width, height), (255, 58, 48, 0))
+    overlay.putalpha(mask)
+    output = io.BytesIO()
+    overlay.save(output, format="PNG")
+    return output.getvalue()
+
+
+class ImageResolver:
+    def __init__(self, image_root: Path):
+        self.image_root = image_root.resolve()
+        self._indexed = False
+        self._rel_to_path: dict[str, Path] = {}
+        self._basename_to_paths: dict[str, list[Path]] = {}
+        self._cache: dict[str, tuple[str, Path | None, str | None]] = {}
+
+    def resolve(self, file_name: str | None) -> tuple[str, Path | None, str | None]:
+        rel_name = normalize_relpath(file_name)
+        if not rel_name:
+            return ("missing", None, "No file_name is present for this image.")
+        if rel_name in self._cache:
+            return self._cache[rel_name]
+
+        exact = (self.image_root / rel_name).resolve()
+        if self._is_safe(exact) and exact.is_file():
+            result = ("exact", exact, None)
+            self._cache[rel_name] = result
+            return result
+
+        images_exact = (self.image_root / "images" / rel_name).resolve()
+        if self._is_safe(images_exact) and images_exact.is_file():
+            result = ("exact", images_exact, None)
+            self._cache[rel_name] = result
+            return result
+
+        self._build_index()
+        lowered = rel_name.lower()
+
+        suffix_matches = [
+            path for rel, path in self._rel_to_path.items() if rel == lowered or rel.endswith("/" + lowered)
+        ]
+        if len(suffix_matches) == 1:
+            result = ("suffix", suffix_matches[0], None)
+            self._cache[rel_name] = result
+            return result
+        if len(suffix_matches) > 1:
+            result = (
+                "ambiguous",
+                None,
+                f"{len(suffix_matches)} files end with {rel_name}; choose a more specific image root.",
+            )
+            self._cache[rel_name] = result
+            return result
+
+        basename = posixpath.basename(lowered)
+        basename_matches = self._basename_to_paths.get(basename, [])
+        if len(basename_matches) == 1:
+            result = ("basename", basename_matches[0], None)
+            self._cache[rel_name] = result
+            return result
+        if len(basename_matches) > 1:
+            result = (
+                "ambiguous",
+                None,
+                f"{len(basename_matches)} files are named {basename}; preserve folders or choose a more specific root.",
+            )
+            self._cache[rel_name] = result
+            return result
+
+        result = ("missing", None, f"No image found for {rel_name} under {self.image_root}.")
+        self._cache[rel_name] = result
+        return result
+
+    def _build_index(self) -> None:
+        if self._indexed or not self.image_root.exists():
+            self._indexed = True
+            return
+        for root, _, files in os.walk(self.image_root):
+            root_path = Path(root)
+            for name in files:
+                path = root_path / name
+                if path.suffix.lower() not in IMAGE_EXTENSIONS:
+                    continue
+                rel = normalize_relpath(str(path.relative_to(self.image_root))).lower()
+                self._rel_to_path[rel] = path
+                self._basename_to_paths.setdefault(path.name.lower(), []).append(path)
+        self._indexed = True
+
+    def _is_safe(self, path: Path) -> bool:
+        try:
+            path.relative_to(self.image_root)
+            return True
+        except ValueError:
+            return False
+
+
+class MaskDataset:
+    def __init__(self, parquet_path: Path, image_root: Path, decisions_path: Path, exports_dir: Path):
+        self.parquet_path = parquet_path.resolve()
+        self.image_root = image_root.resolve()
+        self.decisions_path = decisions_path
+        self.exports_dir = exports_dir
+        self.export_path = self.exports_dir / "updated_masks.parquet"
+        self.parquet = pq.ParquetFile(self.parquet_path)
+        self.records: list[dict[str, Any]] = []
+        self.images: list[dict[str, Any]] = []
+        self.records_by_key: dict[str, dict[str, Any]] = {}
+        self.resolver = ImageResolver(self.image_root)
+        self.decisions = self._load_decisions()
+        self._build_index()
+
+    def _build_index(self) -> None:
+        available = set(self.parquet.schema_arrow.names)
+        columns = [column for column in INDEX_COLUMNS if column in available]
+        image_lookup: dict[tuple[Any, Any], int] = {}
+        row_offset = 0
+
+        for group_index in range(self.parquet.metadata.num_row_groups):
+            table = self.parquet.read_row_group(group_index, columns=columns)
+            rows = table.to_pylist()
+            for local_index, row in enumerate(rows):
+                record = {column: jsonable(row.get(column)) for column in columns}
+                record["row_index"] = row_offset + local_index
+                record["file_name"] = normalize_relpath(record.get("file_name"))
+                record["key"] = mask_key(record)
+
+                image_group = (record.get("image_id"), record.get("file_name"))
+                image_index = image_lookup.get(image_group)
+                if image_index is None:
+                    image_index = len(self.images)
+                    image_lookup[image_group] = image_index
+                    self.images.append(
+                        {
+                            "image_index": image_index,
+                            "image_id": record.get("image_id"),
+                            "file_name": record.get("file_name"),
+                            "image_width": record.get("image_width"),
+                            "image_height": record.get("image_height"),
+                            "mask_keys": [],
+                        }
+                    )
+
+                record["image_index"] = image_index
+                record["mask_index"] = len(self.images[image_index]["mask_keys"])
+                self.images[image_index]["mask_keys"].append(record["key"])
+                self.records.append(record)
+                self.records_by_key[record["key"]] = record
+            row_offset += self.parquet.metadata.row_group(group_index).num_rows
+
+    def _load_decisions(self) -> dict[str, Any]:
+        if self.decisions_path.exists():
+            with self.decisions_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            data.setdefault("source_parquet", str(self.parquet_path))
+            data.setdefault("cursor", {"image_index": 0, "mask_index": 0})
+            data.setdefault("decisions", {})
+            return data
+        return {
+            "source_parquet": str(self.parquet_path),
+            "updated_at": None,
+            "cursor": {"image_index": 0, "mask_index": 0},
+            "decisions": {},
+        }
+
+    def state(self) -> dict[str, Any]:
+        accepted = sum(1 for item in self.decisions["decisions"].values() if item.get("decision") == "accepted")
+        deleted = sum(1 for item in self.decisions["decisions"].values() if item.get("decision") == "deleted")
+        return {
+            "source_parquet": str(self.parquet_path),
+            "image_root": str(self.image_root),
+            "decisions_path": str(self.decisions_path),
+            "export_path": str(self.export_path),
+            "rows": len(self.records),
+            "images": len(self.images),
+            "row_groups": self.parquet.metadata.num_row_groups,
+            "cursor": self.decisions.get("cursor", {"image_index": 0, "mask_index": 0}),
+            "decision_counts": {
+                "accepted": accepted,
+                "deleted": deleted,
+                "undecided": max(0, len(self.records) - accepted - deleted),
+            },
+        }
+
+    def mask_payload(self, image_index: int, mask_index: int) -> dict[str, Any]:
+        if image_index < 0 or image_index >= len(self.images):
+            raise HTTPException(status_code=404, detail="Image index is out of range.")
+        image = self.images[image_index]
+        if mask_index < 0 or mask_index >= len(image["mask_keys"]):
+            raise HTTPException(status_code=404, detail="Mask index is out of range for this image.")
+
+        key = image["mask_keys"][mask_index]
+        record = self.records_by_key[key]
+        status, path, message = self.resolver.resolve(image.get("file_name"))
+        decision = self.decisions["decisions"].get(key)
+        return {
+            "image": {
+                "image_index": image_index,
+                "image_count": len(self.images),
+                "image_id": image.get("image_id"),
+                "file_name": image.get("file_name"),
+                "image_width": image.get("image_width"),
+                "image_height": image.get("image_height"),
+                "mask_count": len(image["mask_keys"]),
+                "image_url": f"/api/image-file/{image_index}" if path else None,
+                "image_status": status,
+                "image_message": message,
+            },
+            "mask": {
+                "key": key,
+                "mask_index": mask_index,
+                "row_index": record.get("row_index"),
+                "overlay_url": f"/api/mask-overlay/{key}.png",
+                "mask_rle_height": record.get("mask_rle_height"),
+                "mask_rle_width": record.get("mask_rle_width"),
+                "mask_score": record.get("mask_score"),
+                "bbox": record.get("bbox"),
+                "label": record.get("label"),
+                "species": record.get("species"),
+                "common_name": record.get("common_name"),
+                "category": record.get("category"),
+                "prompt_class": record.get("prompt_class"),
+                "decision": decision,
+            },
+        }
+
+    def image_path(self, image_index: int) -> Path:
+        if image_index < 0 or image_index >= len(self.images):
+            raise HTTPException(status_code=404, detail="Image index is out of range.")
+        status, path, message = self.resolver.resolve(self.images[image_index].get("file_name"))
+        if path is None:
+            raise HTTPException(status_code=404, detail=message or f"Image is {status}.")
+        return path
+
+    def overlay_png(self, key: str) -> bytes:
+        record = self.records_by_key.get(key)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Mask key was not found.")
+        counts = record.get("mask_rle_counts")
+        height = int(record.get("mask_rle_height") or record.get("image_height") or 0)
+        width = int(record.get("mask_rle_width") or record.get("image_width") or 0)
+        if not counts or height <= 0 or width <= 0:
+            raise HTTPException(status_code=404, detail="Mask RLE or dimensions are missing.")
+        return rle_to_overlay_png(counts, height, width)
+
+    def set_decision(self, request: DecisionRequest) -> dict[str, Any]:
+        if request.decision not in {"accepted", "deleted"}:
+            raise HTTPException(status_code=400, detail="Decision must be accepted or deleted.")
+        record = self.records_by_key.get(request.key)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Mask key was not found.")
+        entry = {
+            "decision": request.decision,
+            "decided_at": utc_now(),
+            "row_index": record.get("row_index"),
+            "image_index": request.image_index,
+            "mask_index": request.mask_index,
+            "image_id": record.get("image_id"),
+            "file_name": record.get("file_name"),
+            "mask_score": record.get("mask_score"),
+            "bbox": record.get("bbox"),
+            "label": record.get("label"),
+            "species": record.get("species"),
+            "common_name": record.get("common_name"),
+        }
+        self.decisions["decisions"][request.key] = entry
+        self.decisions["cursor"] = {"image_index": request.image_index, "mask_index": request.mask_index}
+        return entry
+
+    def save(self, image_index: int, mask_index: int) -> Path:
+        self.decisions["source_parquet"] = str(self.parquet_path)
+        self.decisions["updated_at"] = utc_now()
+        self.decisions["cursor"] = {"image_index": image_index, "mask_index": mask_index}
+        self.decisions_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.decisions_path.open("w", encoding="utf-8") as handle:
+            json.dump(self.decisions, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        return self.decisions_path
+
+    def export_parquet(self) -> Path:
+        deleted_rows = {
+            int(entry["row_index"])
+            for entry in self.decisions["decisions"].values()
+            if entry.get("decision") == "deleted" and entry.get("row_index") is not None
+        }
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        writer: pq.ParquetWriter | None = None
+        row_offset = 0
+        try:
+            for group_index in range(self.parquet.metadata.num_row_groups):
+                table = self.parquet.read_row_group(group_index)
+                row_count = table.num_rows
+                keep = [row_offset + index not in deleted_rows for index in range(row_count)]
+                if not all(keep):
+                    table = table.filter(pa.array(keep))
+                if writer is None:
+                    writer = pq.ParquetWriter(self.export_path, table.schema)
+                if table.num_rows:
+                    writer.write_table(table)
+                row_offset += row_count
+            if writer is None:
+                empty = self.parquet.read_row_group(0).slice(0, 0)
+                writer = pq.ParquetWriter(self.export_path, empty.schema)
+        finally:
+            if writer is not None:
+                writer.close()
+        return self.export_path
+
+
+def create_app(dataset: MaskDataset) -> FastAPI:
+    app = FastAPI(title="ConCor Wildlife Verification Interface")
+    static_dir = Path(__file__).resolve().parent / "static"
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(static_dir / "index.html")
+
+    @app.get("/api/state")
+    def state() -> dict[str, Any]:
+        return dataset.state()
+
+    @app.get("/api/mask")
+    def mask(image_index: int = 0, mask_index: int = 0) -> dict[str, Any]:
+        return dataset.mask_payload(image_index, mask_index)
+
+    @app.get("/api/image-file/{image_index}")
+    def image_file(image_index: int) -> FileResponse:
+        return FileResponse(dataset.image_path(image_index))
+
+    @app.get("/api/mask-overlay/{key}.png")
+    def mask_overlay(key: str) -> StreamingResponse:
+        return StreamingResponse(io.BytesIO(dataset.overlay_png(key)), media_type="image/png")
+
+    @app.post("/api/decision")
+    def decision(request: DecisionRequest) -> dict[str, Any]:
+        return dataset.set_decision(request)
+
+    @app.post("/api/save")
+    def save(request: SaveRequest) -> dict[str, Any]:
+        path = dataset.save(request.image_index, request.mask_index)
+        return {"saved": True, "path": str(path), "state": dataset.state()}
+
+    @app.get("/api/download/json")
+    def download_json() -> FileResponse:
+        cursor = dataset.decisions.get("cursor", {"image_index": 0, "mask_index": 0})
+        path = dataset.save(int(cursor.get("image_index", 0)), int(cursor.get("mask_index", 0)))
+        return FileResponse(path, filename=path.name, media_type="application/json")
+
+    @app.post("/api/export")
+    def export() -> dict[str, Any]:
+        path = dataset.export_parquet()
+        return {"exported": True, "path": str(path)}
+
+    @app.get("/api/download/parquet")
+    def download_parquet() -> FileResponse:
+        path = dataset.export_parquet()
+        return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+    @app.exception_handler(HTTPException)
+    def http_exception_handler(_, exc: HTTPException) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+    return app
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Review wildlife masks from a parquet file.")
+    parser.add_argument("--parquet", default="masks.parquet", help="Path to the masks parquet file.")
+    parser.add_argument("--image-root", default="data/images", help="Root folder containing unpacked images.")
+    parser.add_argument("--decisions", default="edits/decisions.json", help="Path to the decisions JSON file.")
+    parser.add_argument("--exports-dir", default="exports", help="Folder for exported parquet files.")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for the local web server.")
+    parser.add_argument("--port", type=int, default=8000, help="Port for the local web server.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    dataset = MaskDataset(
+        parquet_path=Path(args.parquet),
+        image_root=Path(args.image_root),
+        decisions_path=Path(args.decisions),
+        exports_dir=Path(args.exports_dir),
+    )
+    app = create_app(dataset)
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ConCor Wildlife Verification</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>ConCor Wildlife Verification</h1>
+        <p id="datasetSummary">Loading dataset...</p>
+      </div>
+      <div class="actions">
+        <button id="saveButton" type="button">Save JSON</button>
+        <button id="downloadJsonButton" type="button">Download JSON</button>
+        <button id="exportButton" type="button">Export Parquet</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="viewerPanel">
+        <div class="navRow">
+          <button id="prevImageButton" type="button">Prev Image</button>
+          <div id="imageCounter" class="counter">Image 0 / 0</div>
+          <button id="nextImageButton" type="button">Next Image</button>
+        </div>
+
+        <div class="stage" id="stage">
+          <img id="photo" alt="" />
+          <img id="overlay" alt="" />
+          <div id="missingImage" class="missingImage"></div>
+        </div>
+
+        <div class="navRow">
+          <button id="prevMaskButton" type="button">Prev Mask</button>
+          <div id="maskCounter" class="counter">Mask 0 / 0</div>
+          <button id="nextMaskButton" type="button">Next Mask</button>
+        </div>
+      </section>
+
+      <aside class="sidePanel">
+        <div class="decisionBox">
+          <div id="decisionStatus" class="decisionStatus">Undecided</div>
+          <div class="decisionButtons">
+            <button id="acceptButton" class="accept" type="button">Accept</button>
+            <button id="deleteButton" class="delete" type="button">Delete</button>
+          </div>
+        </div>
+
+        <dl class="metadata">
+          <dt>File</dt>
+          <dd id="fileName">-</dd>
+          <dt>Image ID</dt>
+          <dd id="imageId">-</dd>
+          <dt>Label</dt>
+          <dd id="label">-</dd>
+          <dt>Species</dt>
+          <dd id="species">-</dd>
+          <dt>Common Name</dt>
+          <dd id="commonName">-</dd>
+          <dt>Score</dt>
+          <dd id="score">-</dd>
+          <dt>BBox</dt>
+          <dd id="bbox">-</dd>
+          <dt>Row</dt>
+          <dd id="rowIndex">-</dd>
+          <dt>Image Status</dt>
+          <dd id="imageStatus">-</dd>
+        </dl>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast"></div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

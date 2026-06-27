@@ -1,0 +1,236 @@
+# ConCor Wildlife Verification Interface
+
+A small CPU-only local web app for reviewing wildlife mask proposals from a parquet file, saving accept/delete decisions to JSON, resuming later, and exporting a filtered parquet with rejected masks removed.
+
+## Overview
+
+The interface opens a `masks.parquet` file, groups masks by image, and lets you review one image and one mask at a time. For each mask, you can accept it or delete it. Decisions are held in memory until you click **Save JSON**, at which point the app writes `edits/decisions.json`. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions.
+
+The original parquet is never overwritten. When you export, the app writes a new parquet to `exports/updated_masks.parquet`; rows marked `deleted` are removed, while accepted and undecided masks remain unchanged.
+
+## Features
+
+- Navigate images.
+- Navigate masks within each image.
+- Accept or delete each mask.
+- Revisit masks and see prior decisions.
+- Save decisions to JSON.
+- Resume from an existing parquet plus JSON.
+- Download the current JSON.
+- Export an updated parquet with deleted masks removed.
+- Run fully on CPU on a laptop or Hyak compute node.
+- Resolve images from exact parquet paths, nested unpacked folders, or flat folders when filenames are unambiguous.
+- Show a blank/mask-only view when an image is missing or ambiguous.
+
+## Data Layout
+
+Recommended local layout from the repo root:
+
+```text
+ConCor-Wildlife-Verification-Interface/
+  server.py
+  static/
+  requirements.txt
+  data/
+    masks.parquet
+    images/
+      S1/...
+      S2/...
+  edits/
+    decisions.json
+  exports/
+    updated_masks.parquet
+```
+
+`data/`, `masks.parquet`, `edits/`, and `exports/` are ignored by Git. The sample/debug parquet and copied image data are local working files and should not be committed.
+
+Python 3.11+ is sufficient. The commands below use Python 3.12 when available.
+
+For the current local debug setup, the image data comes from:
+
+```text
+../SpeciesDataset/datasets/SnapshotSerengeti/data
+```
+
+The current Snapshot Serengeti image tree already uses parquet-compatible relative paths under `data/images/...`, so no filename changes are expected. If a future dataset is unpacked differently, point `--image-root` at the folder containing images. The app first tries exact relative paths, then recursively searches for path suffix matches, then tries basename matches for flat folders. If a basename appears more than once, the app marks that image ambiguous rather than guessing.
+
+## Expected Parquet Columns
+
+The app is built for parquet files with these key columns:
+
+- `image_id`
+- `file_name`
+- `image_width`
+- `image_height`
+- `mask_rle_counts`
+- `mask_rle_height`
+- `mask_rle_width`
+- `mask_score`
+- `bbox`
+- `label`
+- `species`
+- `common_name`
+- metadata columns such as `category`, `prompt_class`, `image_metadata`, and annotation metadata
+
+The app reads available columns and ignores optional columns that are missing. Mask overlays are generated from the COCO-style RLE stored in `mask_rle_counts`.
+
+## Decision JSON
+
+By default, decisions are saved to:
+
+```text
+edits/decisions.json
+```
+
+The JSON stores:
+
+- `source_parquet`: the parquet path used when the decisions were saved.
+- `updated_at`: the last save time.
+- `cursor`: the current image and mask index for resuming.
+- `decisions`: accept/delete decisions keyed by a stable hash derived from `image_id`, `file_name`, `mask_rle_counts`, `bbox`, and `mask_score`.
+
+Each mask decision records `accepted` or `deleted`, plus useful row and image metadata such as `row_index`, `image_id`, `file_name`, `mask_score`, `bbox`, `label`, `species`, and `common_name`.
+
+## Export Semantics
+
+- The original parquet is never overwritten.
+- Rows marked `deleted` are removed.
+- Rows marked `accepted` remain unchanged.
+- Undecided rows remain unchanged.
+- No extra decision columns are added to the exported parquet.
+- The updated parquet is written to `exports/updated_masks.parquet`.
+
+## Laptop / Local CPU Quick Start
+
+Run these commands from the directory where you want to clone the repo:
+
+```bash
+git clone git@github.com:suryathecreator/ConCor-Wildlife-Verification-Interface.git
+cd ConCor-Wildlife-Verification-Interface
+/usr/bin/python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+mkdir -p data edits exports
+python server.py --parquet data/masks.parquet --image-root data/images --host 127.0.0.1 --port 8000
+```
+
+Open:
+
+```text
+http://127.0.0.1:8000
+```
+
+## Current Local Snapshot Serengeti Debug Setup
+
+From the repo root:
+
+```bash
+mkdir -p data edits exports
+rsync -a ../SpeciesDataset/datasets/SnapshotSerengeti/data/ data/
+cp ../SpeciesDataset/datasets/SnapshotSerengeti/outputs/fixed3/masks.parquet data/masks.parquet
+python server.py --parquet data/masks.parquet --image-root data/images --host 127.0.0.1 --port 8000
+```
+
+No filename updates are expected for this dataset because the copied `data/images/...` paths already match the parquet `file_name` values. If validation ever requires a compatibility mirror or filename adjustment, document exactly what changed before sharing the run.
+
+## Future Unpacked-Image Setup
+
+For future datasets, place the parquet and unpacked images under a data-like folder:
+
+```bash
+mkdir -p data
+cp /path/to/masks.parquet data/masks.parquet
+cp -R /path/to/unpacked/images data/images
+python server.py --parquet data/masks.parquet --image-root data/images
+```
+
+The images do not need to be flattened. The app walks `data/images` recursively when exact parquet paths do not resolve.
+
+## Resume A Review
+
+```bash
+python server.py --parquet data/masks.parquet --image-root data/images --decisions edits/decisions.json
+```
+
+## Hyak Interactive CPU Run
+
+This app does not need a GPU. Run it on a CPU compute node, then tunnel the port to your laptop.
+
+On your laptop:
+
+```bash
+ssh <uw-netid>@klone.hyak.uw.edu
+```
+
+On Hyak:
+
+```bash
+salloc --account=<account> --partition=<cpu-partition> --cpus-per-task=2 --mem=8G --time=02:00:00
+hostname -f
+cd /gscratch/<group>/<uw-netid>/ConCor-Wildlife-Verification-Interface
+/usr/bin/python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python server.py --parquet data/masks.parquet --image-root data/images --host 0.0.0.0 --port 8000
+```
+
+If `/usr/bin/python3.12` on Hyak cannot bootstrap `pip`, use a module-provided Python 3.11+ instead. On this machine, the following path worked for validation:
+
+```bash
+/mmfs1/sw/contrib/coenv-src/python/3.11.9/bin/python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python server.py --parquet data/masks.parquet --image-root data/images --host 0.0.0.0 --port 8000
+```
+
+Leave the server running. From a new terminal on your laptop:
+
+```bash
+ssh -N -L 8000:<compute-node-hostname>:8000 <uw-netid>@klone.hyak.uw.edu
+```
+
+Open:
+
+```text
+http://127.0.0.1:8000
+```
+
+Replace `<compute-node-hostname>` with the value printed by `hostname -f` inside the allocation.
+
+## Technical Details
+
+- Backend: small FastAPI app in `server.py`.
+- Frontend: static HTML/CSS/JS served by the backend.
+- Parquet: read with PyArrow using row-group chunks for indexing and lazy row access where possible.
+- Image resolution: exact relative path lookup first, recursive suffix lookup second, basename lookup third.
+- Mask rendering: the server decodes COCO-style RLE masks and serves transparent PNG overlays.
+- File safety: the server only serves images found under the configured `--image-root`.
+- Runtime: CPU only; no GPU, CUDA, model weights, or training dependencies are required.
+
+## Useful Commands
+
+Save decisions from the UI with **Save JSON**, or download the current JSON with **Download JSON**.
+
+Export and download a filtered parquet with **Export Parquet**.
+
+Run with a different port:
+
+```bash
+python server.py --parquet data/masks.parquet --image-root data/images --port 8010
+```
+
+Run against an unpacked folder whose images are not nested exactly like the parquet:
+
+```bash
+python server.py --parquet data/masks.parquet --image-root /path/to/unpacked/images
+```
+
+## Git Notes
+
+Commit only source, docs, and configuration files. Do not commit:
+
+- `masks.parquet`
+- `data/`
+- `.venv/`
+- `edits/*.json`
+- `exports/*.parquet`
