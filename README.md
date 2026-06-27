@@ -23,10 +23,11 @@ In the interface:
 - In editable review mode, **Accept** marks the current mask as kept.
 - In editable review mode, **Delete** marks the current mask as removed from the exported parquet.
 - In editable review mode, **Save JSON** writes the current decisions to `edits/decisions.json` as a local checkpoint.
+- In editable review mode, **Download JSON** saves first, then downloads only `decisions.json`.
 - In editable review mode, **Export + Download Bundle** first saves `edits/decisions.json`, then writes `exports/updated_masks.parquet`, then downloads `exports/review_outputs.zip` containing both files.
 - In read-only viewer/diff modes, the edit/export buttons are hidden and the status badge shows whether a mask is just being viewed, kept, removed, or added.
 
-The app does not autosave each accept/delete click to JSON. Decisions live in server memory until **Save JSON** or **Export + Download Bundle** writes `edits/decisions.json`. Use **Save JSON** periodically, and use **Export + Download Bundle** when you want the JSON and updated parquet together.
+The app does not autosave each accept/delete click to JSON. Decisions live in server memory until **Save JSON**, **Download JSON**, or **Export + Download Bundle** writes `edits/decisions.json`. Use **Save JSON** periodically, **Download JSON** when you only need the edit log, and **Export + Download Bundle** when you want the JSON and updated parquet together.
 
 Minimum parquet requirements:
 
@@ -96,7 +97,7 @@ python server.py --exported-parquet exports/updated_masks.parquet --image-root d
 
 The interface opens a parquet file, groups masks by image, and lets you review one image and one mask at a time. In editable review mode, you can accept or delete each mask. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions. In read-only viewer mode, you can inspect a single parquet without editing. In read-only diff mode, you can compare an original parquet against an exported parquet and inspect which masks were kept, removed, or added.
 
-The original parquet is never overwritten. When you export, the app saves the current JSON, writes a new parquet to `exports/updated_masks.parquet`, and downloads `exports/review_outputs.zip` with both outputs. Rows marked `deleted` are removed, while accepted and undecided masks remain unchanged.
+The original parquet is never overwritten. You can download just the current JSON at any point. When you export, the app saves the current JSON, writes a new parquet to `exports/updated_masks.parquet`, and downloads `exports/review_outputs.zip` with both outputs. Rows marked `deleted` are removed, while accepted and undecided masks remain unchanged.
 
 ## Features
 
@@ -106,6 +107,7 @@ The original parquet is never overwritten. When you export, the app saves the cu
 - Revisit masks and see prior decisions.
 - Resume from an existing parquet plus JSON.
 - Save decisions to JSON checkpoints.
+- Download decisions as JSON only.
 - Export an updated parquet with deleted masks removed.
 - Download the saved JSON and updated parquet together as one bundle.
 - View a single parquet without editing via `--original-parquet` or `--exported-parquet`.
@@ -198,7 +200,7 @@ The JSON stores:
 
 Each mask decision records `accepted` or `deleted`, plus useful row and image metadata such as `row_index`, `image_id`, `file_name`, `mask_score`, `bbox`, `label`, `species`, and `common_name`.
 
-Clicking **Export + Download Bundle** also saves this JSON before writing the parquet, so the downloaded JSON and parquet describe the same review state.
+Clicking **Download JSON** saves this JSON and downloads only `decisions.json`. Clicking **Export + Download Bundle** also saves this JSON before writing the parquet, so the bundled JSON and parquet describe the same review state.
 
 ## Export Semantics
 
@@ -363,6 +365,8 @@ Replace `<compute-node-hostname>` with the value printed by `hostname -f` inside
 ## Useful Commands
 
 Save decisions from the UI with **Save JSON** for a local checkpoint.
+
+Download just the edit log with **Download JSON**. It saves first, then downloads `decisions.json`.
 
 Export from the UI with **Export + Download Bundle**. This saves `edits/decisions.json`, writes `exports/updated_masks.parquet`, and downloads `exports/review_outputs.zip` containing both files.
 

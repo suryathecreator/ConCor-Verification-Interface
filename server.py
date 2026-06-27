@@ -629,8 +629,8 @@ def create_app(dataset: MaskDataset) -> FastAPI:
         if dataset.read_only:
             raise HTTPException(status_code=400, detail="This mode does not have decisions JSON to download.")
         image_index, mask_index = dataset.cursor_values()
-        _, _, path = dataset.export_bundle(image_index, mask_index)
-        return FileResponse(path, filename=path.name, media_type="application/zip")
+        path = dataset.save(image_index, mask_index)
+        return FileResponse(path, filename=path.name, media_type="application/json")
 
     @app.post("/api/export")
     def export(request: SaveRequest | None = Body(default=None)) -> dict[str, Any]:

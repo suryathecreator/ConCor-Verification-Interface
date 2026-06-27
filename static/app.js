@@ -6,6 +6,7 @@ const el = {
   datasetSummary: document.getElementById("datasetSummary"),
   actionHelp: document.getElementById("actionHelp"),
   saveButton: document.getElementById("saveButton"),
+  downloadJsonButton: document.getElementById("downloadJsonButton"),
   exportButton: document.getElementById("exportButton"),
   prevImageButton: document.getElementById("prevImageButton"),
   nextImageButton: document.getElementById("nextImageButton"),
@@ -94,12 +95,13 @@ function renderModeControls() {
   el.acceptButton.style.display = hidden;
   el.deleteButton.style.display = hidden;
   el.saveButton.style.display = hidden;
+  el.downloadJsonButton.style.display = hidden;
   el.exportButton.style.display = hidden;
   if (state.read_only) {
     el.actionHelp.textContent = "Read-only mode: flip through images and masks; edit, save, and export controls are disabled.";
   } else {
     el.actionHelp.textContent =
-      "Save JSON writes a checkpoint. Export + Download Bundle saves JSON first, writes the updated parquet, then downloads both files together.";
+      "Save JSON writes a checkpoint. Download JSON saves then downloads only the JSON. Export + Download Bundle saves JSON, writes the updated parquet, then downloads both files together.";
   }
 }
 
@@ -228,6 +230,24 @@ async function saveJson() {
   toast(`Saved ${result.path}`);
 }
 
+async function downloadJson() {
+  if (state.read_only) {
+    toast("This mode does not download decisions JSON.");
+    return;
+  }
+  const result = await api("/api/save", {
+    method: "POST",
+    body: JSON.stringify({
+      image_index: current.imageIndex,
+      mask_index: current.maskIndex,
+    }),
+  });
+  state = result.state;
+  renderSummary();
+  toast(`Saved ${result.path}`);
+  window.location.href = "/api/download/json";
+}
+
 async function exportParquet() {
   if (state.read_only) {
     toast("This mode does not export a new parquet.");
@@ -253,6 +273,7 @@ el.nextMaskButton.addEventListener("click", () => moveMask(1));
 el.acceptButton.addEventListener("click", () => setDecision("accepted"));
 el.deleteButton.addEventListener("click", () => setDecision("deleted"));
 el.saveButton.addEventListener("click", saveJson);
+el.downloadJsonButton.addEventListener("click", downloadJson);
 el.exportButton.addEventListener("click", exportParquet);
 
 window.addEventListener("keydown", (event) => {
