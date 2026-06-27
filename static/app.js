@@ -73,10 +73,29 @@ async function loadState() {
 }
 
 function renderSummary() {
-  const counts = state.decision_counts;
-  el.datasetSummary.textContent =
-    `${state.images} images, ${state.rows} masks, ` +
-    `${counts.accepted} accepted, ${counts.deleted} deleted, ${counts.undecided} undecided`;
+  if (state.mode === "diff" && state.diff_counts) {
+    const counts = state.diff_counts;
+    el.datasetSummary.textContent =
+      `${state.images} images, ${state.rows} masks, ` +
+      `${counts.kept} kept, ${counts.removed} removed, ${counts.added} added`;
+  } else if (state.read_only) {
+    el.datasetSummary.textContent = `${state.images} images, ${state.rows} masks, read-only dataset viewer`;
+  } else {
+    const counts = state.decision_counts;
+    el.datasetSummary.textContent =
+      `${state.images} images, ${state.rows} masks, ` +
+      `${counts.accepted} accepted, ${counts.deleted} deleted, ${counts.undecided} undecided`;
+  }
+  renderModeControls();
+}
+
+function renderModeControls() {
+  const hidden = state.read_only ? "none" : "";
+  el.acceptButton.style.display = hidden;
+  el.deleteButton.style.display = hidden;
+  el.saveButton.style.display = hidden;
+  el.downloadJsonButton.style.display = hidden;
+  el.exportButton.style.display = hidden;
 }
 
 async function loadMask(imageIndex, maskIndex) {
@@ -125,12 +144,23 @@ function renderPayload(payload) {
   el.rowIndex.textContent = text(mask.row_index);
   el.imageStatus.textContent = image.image_status + (image.image_message ? `: ${image.image_message}` : "");
 
-  renderDecision(mask.decision?.decision);
+  renderDecision(mask.diff_status || mask.decision?.decision, mask.diff_source);
 }
 
-function renderDecision(decision) {
+function renderDecision(decision, diffSource = null) {
   el.decisionStatus.className = "decisionStatus";
-  if (decision === "accepted") {
+  if (decision === "kept") {
+    el.decisionStatus.textContent = "Kept in exported parquet";
+    el.decisionStatus.classList.add("accepted");
+  } else if (decision === "removed") {
+    el.decisionStatus.textContent = "Removed from exported parquet";
+    el.decisionStatus.classList.add("deleted");
+  } else if (decision === "added") {
+    el.decisionStatus.textContent = "Added in exported parquet";
+    el.decisionStatus.classList.add("added");
+  } else if (state?.read_only) {
+    el.decisionStatus.textContent = diffSource ? text(diffSource) : "Read-only viewer";
+  } else if (decision === "accepted") {
     el.decisionStatus.textContent = "Accepted";
     el.decisionStatus.classList.add("accepted");
   } else if (decision === "deleted") {
@@ -157,6 +187,10 @@ async function moveMask(delta) {
 
 async function setDecision(decision) {
   if (!currentPayload) return;
+  if (state.read_only) {
+    toast("This mode is read-only.");
+    return;
+  }
   const entry = await api("/api/decision", {
     method: "POST",
     body: JSON.stringify({
@@ -173,6 +207,10 @@ async function setDecision(decision) {
 }
 
 async function saveJson() {
+  if (state.read_only) {
+    toast("This mode does not save decisions JSON.");
+    return;
+  }
   const result = await api("/api/save", {
     method: "POST",
     body: JSON.stringify({
@@ -186,6 +224,10 @@ async function saveJson() {
 }
 
 async function exportParquet() {
+  if (state.read_only) {
+    toast("This mode does not export a new parquet.");
+    return;
+  }
   const result = await api("/api/export", { method: "POST", body: "{}" });
   toast(`Exported ${result.path}`);
   window.location.href = "/api/download/parquet";

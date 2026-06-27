@@ -257,6 +257,9 @@ class MaskDataset:
         decisions_path: Path,
         exports_dir: Path,
         columns: ColumnConfig | None = None,
+        mode: str = "review",
+        read_only: bool = False,
+        comparison_parquet_path: Path | None = None,
     ):
         self.parquet_path = parquet_path.resolve()
         self.image_root = image_root.resolve()
@@ -265,6 +268,10 @@ class MaskDataset:
         self.export_path = self.exports_dir / "updated_masks.parquet"
         self.parquet = pq.ParquetFile(self.parquet_path)
         self.columns = columns or ColumnConfig()
+        self.mode = mode
+        self.read_only = read_only
+        self.comparison_parquet_path = comparison_parquet_path.resolve() if comparison_parquet_path else None
+        self.diff_counts: dict[str, int] | None = None
         self.records: list[dict[str, Any]] = []
         self.images: list[dict[str, Any]] = []
         self.records_by_key: dict[str, dict[str, Any]] = {}
@@ -273,6 +280,9 @@ class MaskDataset:
         self._build_index()
 
     def _build_index(self) -> None:
+        self._set_records(self._read_records())
+
+    def _read_records(self) -> list[dict[str, Any]]:
         available = set(self.parquet.schema_arrow.names)
         self._validate_required_columns(available)
         canonical_to_source = self.columns.canonical_to_source()
@@ -280,8 +290,8 @@ class MaskDataset:
             source: canonical for canonical, source in canonical_to_source.items() if source in available
         }
         columns = list(dict.fromkeys(source_to_canonical.keys()))
-        image_lookup: dict[tuple[Any, Any], int] = {}
         row_offset = 0
+        records: list[dict[str, Any]] = []
 
         for group_index in range(self.parquet.metadata.num_row_groups):
             table = self.parquet.read_row_group(group_index, columns=columns)
@@ -294,29 +304,41 @@ class MaskDataset:
                 record["row_index"] = row_offset + local_index
                 record["file_name"] = normalize_relpath(record.get("file_name"))
                 record["key"] = mask_key(record)
-
-                image_group = (record.get("image_id"), record.get("file_name"))
-                image_index = image_lookup.get(image_group)
-                if image_index is None:
-                    image_index = len(self.images)
-                    image_lookup[image_group] = image_index
-                    self.images.append(
-                        {
-                            "image_index": image_index,
-                            "image_id": record.get("image_id"),
-                            "file_name": record.get("file_name"),
-                            "image_width": record.get("image_width"),
-                            "image_height": record.get("image_height"),
-                            "mask_keys": [],
-                        }
-                    )
-
-                record["image_index"] = image_index
-                record["mask_index"] = len(self.images[image_index]["mask_keys"])
-                self.images[image_index]["mask_keys"].append(record["key"])
-                self.records.append(record)
-                self.records_by_key[record["key"]] = record
+                records.append(record)
             row_offset += self.parquet.metadata.row_group(group_index).num_rows
+        return records
+
+    def _set_records(self, records: list[dict[str, Any]]) -> None:
+        image_lookup: dict[tuple[Any, Any], int] = {}
+        self.records = []
+        self.images = []
+        self.records_by_key = {}
+
+        for record in records:
+            record = dict(record)
+            record["file_name"] = normalize_relpath(record.get("file_name"))
+            record["key"] = record.get("key") or mask_key(record)
+            image_group = (record.get("image_id"), record.get("file_name"))
+            image_index = image_lookup.get(image_group)
+            if image_index is None:
+                image_index = len(self.images)
+                image_lookup[image_group] = image_index
+                self.images.append(
+                    {
+                        "image_index": image_index,
+                        "image_id": record.get("image_id"),
+                        "file_name": record.get("file_name"),
+                        "image_width": record.get("image_width"),
+                        "image_height": record.get("image_height"),
+                        "mask_keys": [],
+                    }
+                )
+
+            record["image_index"] = image_index
+            record["mask_index"] = len(self.images[image_index]["mask_keys"])
+            self.images[image_index]["mask_keys"].append(record["key"])
+            self.records.append(record)
+            self.records_by_key[record["key"]] = record
 
     def _validate_required_columns(self, available: set[str]) -> None:
         missing = []
@@ -335,6 +357,13 @@ class MaskDataset:
             raise ValueError("Missing required parquet columns: " + "; ".join(missing))
 
     def _load_decisions(self) -> dict[str, Any]:
+        if self.read_only:
+            return {
+                "source_parquet": str(self.parquet_path),
+                "updated_at": None,
+                "cursor": {"image_index": 0, "mask_index": 0},
+                "decisions": {},
+            }
         if self.decisions_path.exists():
             with self.decisions_path.open("r", encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -346,14 +375,53 @@ class MaskDataset:
             "source_parquet": str(self.parquet_path),
             "updated_at": None,
             "cursor": {"image_index": 0, "mask_index": 0},
+                "decisions": {},
+        }
+
+    def apply_diff(self, exported_dataset: "MaskDataset") -> None:
+        original_by_key = {record["key"]: record for record in self.records}
+        exported_by_key = {record["key"]: record for record in exported_dataset.records}
+        kept_keys = original_by_key.keys() & exported_by_key.keys()
+        removed_keys = original_by_key.keys() - exported_by_key.keys()
+        added_keys = exported_by_key.keys() - original_by_key.keys()
+        records: list[dict[str, Any]] = []
+
+        for record in self.records:
+            diff_record = dict(record)
+            diff_record["diff_status"] = "kept" if record["key"] in kept_keys else "removed"
+            diff_record["diff_source"] = "original"
+            records.append(diff_record)
+
+        for key in added_keys:
+            diff_record = dict(exported_by_key[key])
+            diff_record["diff_status"] = "added"
+            diff_record["diff_source"] = "exported"
+            records.append(diff_record)
+
+        self.mode = "diff"
+        self.read_only = True
+        self.comparison_parquet_path = exported_dataset.parquet_path
+        self.diff_counts = {
+            "kept": len(kept_keys),
+            "removed": len(removed_keys),
+            "added": len(added_keys),
+        }
+        self.decisions = {
+            "source_parquet": str(self.parquet_path),
+            "updated_at": None,
+            "cursor": {"image_index": 0, "mask_index": 0},
             "decisions": {},
         }
+        self._set_records(records)
 
     def state(self) -> dict[str, Any]:
         accepted = sum(1 for item in self.decisions["decisions"].values() if item.get("decision") == "accepted")
         deleted = sum(1 for item in self.decisions["decisions"].values() if item.get("decision") == "deleted")
         return {
+            "mode": self.mode,
+            "read_only": self.read_only,
             "source_parquet": str(self.parquet_path),
+            "comparison_parquet": str(self.comparison_parquet_path) if self.comparison_parquet_path else None,
             "image_root": str(self.image_root),
             "decisions_path": str(self.decisions_path),
             "export_path": str(self.export_path),
@@ -367,6 +435,7 @@ class MaskDataset:
                 "deleted": deleted,
                 "undecided": max(0, len(self.records) - accepted - deleted),
             },
+            "diff_counts": self.diff_counts,
         }
 
     def mask_payload(self, image_index: int, mask_index: int) -> dict[str, Any]:
@@ -407,6 +476,8 @@ class MaskDataset:
                 "common_name": record.get("common_name"),
                 "category": record.get("category"),
                 "prompt_class": record.get("prompt_class"),
+                "diff_status": record.get("diff_status"),
+                "diff_source": record.get("diff_source"),
                 "decision": decision,
             },
         }
@@ -431,6 +502,8 @@ class MaskDataset:
         return rle_to_overlay_png(counts, height, width)
 
     def set_decision(self, request: DecisionRequest) -> dict[str, Any]:
+        if self.read_only:
+            raise HTTPException(status_code=400, detail="This mode is read-only.")
         if request.decision not in {"accepted", "deleted"}:
             raise HTTPException(status_code=400, detail="Decision must be accepted or deleted.")
         record = self.records_by_key.get(request.key)
@@ -455,6 +528,8 @@ class MaskDataset:
         return entry
 
     def save(self, image_index: int, mask_index: int) -> Path:
+        if self.read_only:
+            raise HTTPException(status_code=400, detail="This mode is read-only.")
         self.decisions["source_parquet"] = str(self.parquet_path)
         self.decisions["updated_at"] = utc_now()
         self.decisions["cursor"] = {"image_index": image_index, "mask_index": mask_index}
@@ -465,6 +540,8 @@ class MaskDataset:
         return self.decisions_path
 
     def export_parquet(self) -> Path:
+        if self.read_only:
+            raise HTTPException(status_code=400, detail="This mode is read-only.")
         deleted_rows = {
             int(entry["row_index"])
             for entry in self.decisions["decisions"].values()
@@ -530,6 +607,8 @@ def create_app(dataset: MaskDataset) -> FastAPI:
 
     @app.get("/api/download/json")
     def download_json() -> FileResponse:
+        if dataset.read_only:
+            raise HTTPException(status_code=400, detail="This mode does not have decisions JSON to download.")
         cursor = dataset.decisions.get("cursor", {"image_index": 0, "mask_index": 0})
         path = dataset.save(int(cursor.get("image_index", 0)), int(cursor.get("mask_index", 0)))
         return FileResponse(path, filename=path.name, media_type="application/json")
@@ -553,7 +632,9 @@ def create_app(dataset: MaskDataset) -> FastAPI:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Review wildlife masks from a parquet file.")
-    parser.add_argument("--parquet", default="masks.parquet", help="Path to the masks parquet file.")
+    parser.add_argument("--parquet", default=None, help="Editable review parquet path. Defaults to masks.parquet.")
+    parser.add_argument("--original-parquet", default=None, help="Original parquet for read-only viewer or diff mode.")
+    parser.add_argument("--exported-parquet", default=None, help="Exported parquet for read-only viewer or diff mode.")
     parser.add_argument("--image-root", default="data/images", help="Root folder containing unpacked images.")
     parser.add_argument("--decisions", default="edits/decisions.json", help="Path to the decisions JSON file.")
     parser.add_argument("--exports-dir", default="exports", help="Folder for exported parquet files.")
@@ -576,26 +657,62 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    dataset = MaskDataset(
-        parquet_path=Path(args.parquet),
-        image_root=Path(args.image_root),
-        decisions_path=Path(args.decisions),
-        exports_dir=Path(args.exports_dir),
-        columns=ColumnConfig(
-            image_id=args.image_id_column,
-            file_name=args.file_name_column,
-            image_width=args.image_width_column,
-            image_height=args.image_height_column,
-            mask_rle_counts=args.mask_rle_column,
-            mask_rle_height=args.mask_height_column,
-            mask_rle_width=args.mask_width_column,
-            mask_score=args.mask_score_column,
-            bbox=args.bbox_column,
-            label=args.label_column,
-            species=args.species_column,
-            common_name=args.common_name_column,
-        ),
+    columns = ColumnConfig(
+        image_id=args.image_id_column,
+        file_name=args.file_name_column,
+        image_width=args.image_width_column,
+        image_height=args.image_height_column,
+        mask_rle_counts=args.mask_rle_column,
+        mask_rle_height=args.mask_height_column,
+        mask_rle_width=args.mask_width_column,
+        mask_score=args.mask_score_column,
+        bbox=args.bbox_column,
+        label=args.label_column,
+        species=args.species_column,
+        common_name=args.common_name_column,
     )
+
+    if args.original_parquet and args.exported_parquet:
+        exported_dataset = MaskDataset(
+            parquet_path=Path(args.exported_parquet),
+            image_root=Path(args.image_root),
+            decisions_path=Path(args.decisions),
+            exports_dir=Path(args.exports_dir),
+            columns=columns,
+            mode="viewer",
+            read_only=True,
+        )
+        dataset = MaskDataset(
+            parquet_path=Path(args.original_parquet),
+            image_root=Path(args.image_root),
+            decisions_path=Path(args.decisions),
+            exports_dir=Path(args.exports_dir),
+            columns=columns,
+            mode="diff",
+            read_only=True,
+            comparison_parquet_path=Path(args.exported_parquet),
+        )
+        dataset.apply_diff(exported_dataset)
+    elif args.original_parquet or args.exported_parquet:
+        dataset = MaskDataset(
+            parquet_path=Path(args.original_parquet or args.exported_parquet),
+            image_root=Path(args.image_root),
+            decisions_path=Path(args.decisions),
+            exports_dir=Path(args.exports_dir),
+            columns=columns,
+            mode="viewer",
+            read_only=True,
+        )
+    else:
+        dataset = MaskDataset(
+            parquet_path=Path(args.parquet or "masks.parquet"),
+            image_root=Path(args.image_root),
+            decisions_path=Path(args.decisions),
+            exports_dir=Path(args.exports_dir),
+            columns=columns,
+            mode="review",
+            read_only=False,
+        )
     app = create_app(dataset)
     uvicorn.run(app, host=args.host, port=args.port)
 

@@ -20,11 +20,12 @@ In the interface:
 
 - **Prev Image / Next Image** moves between images.
 - **Prev Mask / Next Mask** moves between mask proposals for the current image.
-- **Accept** marks the current mask as kept.
-- **Delete** marks the current mask as removed from the exported parquet.
-- **Save JSON** writes the current decisions to `edits/decisions.json`.
-- **Download JSON** saves first, then downloads the saved JSON.
-- **Export Parquet** uses the current in-memory decisions to write and download `exports/updated_masks.parquet`; it does not save the JSON by itself.
+- In editable review mode, **Accept** marks the current mask as kept.
+- In editable review mode, **Delete** marks the current mask as removed from the exported parquet.
+- In editable review mode, **Save JSON** writes the current decisions to `edits/decisions.json`.
+- In editable review mode, **Download JSON** saves first, then downloads the saved JSON.
+- In editable review mode, **Export Parquet** uses the current in-memory decisions to write and download `exports/updated_masks.parquet`; it does not save the JSON by itself.
+- In read-only viewer/diff modes, the edit/export buttons are hidden and the status badge shows whether a mask is just being viewed, kept, removed, or added.
 
 The app does not autosave each accept/delete click to JSON. Decisions live in server memory until **Save JSON** or **Download JSON** writes `edits/decisions.json`. Use **Save JSON** periodically.
 
@@ -70,9 +71,31 @@ file_name images/S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
 = data/images/S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
 ```
 
+To compare an original parquet against an exported parquet:
+
+```bash
+python server.py \
+  --original-parquet data/masks.parquet \
+  --exported-parquet exports/updated_masks.parquet \
+  --image-root data/images
+```
+
+This starts read-only diff mode:
+
+- **Kept** means the mask row exists in both parquets.
+- **Removed** means the mask row exists in the original parquet but not the exported parquet.
+- **Added** means the mask row exists in the exported parquet but not the original parquet.
+
+If you pass only one of `--original-parquet` or `--exported-parquet`, the app starts as a read-only dataset viewer:
+
+```bash
+python server.py --original-parquet data/masks.parquet --image-root data/images
+python server.py --exported-parquet exports/updated_masks.parquet --image-root data/images
+```
+
 ## Overview
 
-The interface opens a `masks.parquet` file, groups masks by image, and lets you review one image and one mask at a time. For each mask, you can accept it or delete it. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions.
+The interface opens a parquet file, groups masks by image, and lets you review one image and one mask at a time. In editable review mode, you can accept or delete each mask. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions. In read-only viewer mode, you can inspect a single parquet without editing. In read-only diff mode, you can compare an original parquet against an exported parquet and inspect which masks were kept, removed, or added.
 
 The original parquet is never overwritten. When you export, the app writes a new parquet to `exports/updated_masks.parquet`; rows marked `deleted` are removed, while accepted and undecided masks remain unchanged.
 
@@ -86,6 +109,8 @@ The original parquet is never overwritten. When you export, the app writes a new
 - Resume from an existing parquet plus JSON.
 - Download the current JSON.
 - Export an updated parquet with deleted masks removed.
+- View a single parquet without editing via `--original-parquet` or `--exported-parquet`.
+- Compare original and exported parquets via `--original-parquet` plus `--exported-parquet`.
 - Run fully on CPU on a laptop or Hyak compute node.
 - Resolve images from exact parquet paths, nested unpacked folders, or flat folders when filenames are unambiguous.
 - Show a blank/mask-only view when an image is missing or ambiguous.
@@ -182,6 +207,36 @@ Each mask decision records `accepted` or `deleted`, plus useful row and image me
 - Undecided rows remain unchanged.
 - No extra decision columns are added to the exported parquet.
 - The updated parquet is written to `exports/updated_masks.parquet`.
+
+## Diff And Viewer Modes
+
+Use the original/exported flags when you want read-only inspection instead of editing:
+
+```bash
+python server.py --original-parquet data/masks.parquet --image-root data/images
+python server.py --exported-parquet exports/updated_masks.parquet --image-root data/images
+```
+
+Passing one parquet this way opens a dataset viewer. You can flip through images and masks, but there are no accept/delete/save/export controls.
+
+Passing both opens a diff viewer:
+
+```bash
+python server.py \
+  --original-parquet data/masks.parquet \
+  --exported-parquet exports/updated_masks.parquet \
+  --image-root data/images
+```
+
+Diff mode compares masks using the same stable mask hash used by decision JSON: canonical `image_id`, `file_name`, `mask_rle_counts`, `bbox`, and `mask_score`. If `bbox` or `mask_score` are missing, the hash still works with the available values. The RLE value is the most important part.
+
+Diff statuses:
+
+- `Kept in exported parquet`: the mask exists in both files.
+- `Removed from exported parquet`: the mask exists in the original but not in the exported file.
+- `Added in exported parquet`: the mask exists in the exported file but not in the original file.
+
+If your original and exported files use non-default column names, pass the same column mapping flags you would use for editable review mode.
 
 ## Laptop / Local CPU Quick Start
 
@@ -318,6 +373,12 @@ Run against an unpacked folder whose images are not nested exactly like the parq
 
 ```bash
 python server.py --parquet data/masks.parquet --image-root /path/to/unpacked/images
+```
+
+Run a read-only diff:
+
+```bash
+python server.py --original-parquet data/masks.parquet --exported-parquet exports/updated_masks.parquet --image-root data/images
 ```
 
 ## Git Notes
