@@ -11,11 +11,11 @@
       <div>
         <h1>ConCor Wildlife Verification</h1>
         <p id="datasetSummary">Loading dataset...</p>
+        <p id="actionHelp" class="actionHelp">Save JSON writes a checkpoint. Export + Download Bundle saves JSON first, writes the updated parquet, then downloads both files together.</p>
       </div>
       <div class="actions">
-        <button id="saveButton" type="button">Save JSON</button>
-        <button id="downloadJsonButton" type="button">Download JSON</button>
-        <button id="exportButton" type="button">Export Parquet</button>
+        <button id="saveButton" type="button" title="Write the current decisions to edits/decisions.json without exporting parquet.">Save JSON</button>
+        <button id="exportButton" type="button" title="Save decisions, write exports/updated_masks.parquet, then download review_outputs.zip with both files.">Export + Download Bundle</button>
       </div>
     </header>
 

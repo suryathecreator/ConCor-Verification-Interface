@@ -6,6 +6,7 @@ import io
 import json
 import os
 import posixpath
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -266,6 +267,7 @@ class MaskDataset:
         self.decisions_path = decisions_path
         self.exports_dir = exports_dir
         self.export_path = self.exports_dir / "updated_masks.parquet"
+        self.bundle_path = self.exports_dir / "review_outputs.zip"
         self.parquet = pq.ParquetFile(self.parquet_path)
         self.columns = columns or ColumnConfig()
         self.mode = mode
@@ -425,6 +427,7 @@ class MaskDataset:
             "image_root": str(self.image_root),
             "decisions_path": str(self.decisions_path),
             "export_path": str(self.export_path),
+            "bundle_path": str(self.bundle_path),
             "columns": self.columns.canonical_to_source(),
             "rows": len(self.records),
             "images": len(self.images),
@@ -539,9 +542,17 @@ class MaskDataset:
             handle.write("\n")
         return self.decisions_path
 
-    def export_parquet(self) -> Path:
+    def cursor_values(self, request: SaveRequest | None = None) -> tuple[int, int]:
+        if request is not None:
+            return request.image_index, request.mask_index
+        cursor = self.decisions.get("cursor", {"image_index": 0, "mask_index": 0})
+        return int(cursor.get("image_index", 0)), int(cursor.get("mask_index", 0))
+
+    def export_parquet(self, image_index: int | None = None, mask_index: int | None = None) -> Path:
         if self.read_only:
             raise HTTPException(status_code=400, detail="This mode is read-only.")
+        if image_index is not None and mask_index is not None:
+            self.save(image_index, mask_index)
         deleted_rows = {
             int(entry["row_index"])
             for entry in self.decisions["decisions"].values()
@@ -569,6 +580,14 @@ class MaskDataset:
             if writer is not None:
                 writer.close()
         return self.export_path
+
+    def export_bundle(self, image_index: int, mask_index: int) -> tuple[Path, Path, Path]:
+        parquet_path = self.export_parquet(image_index, mask_index)
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(self.bundle_path, "w", compression=zipfile.ZIP_STORED) as bundle:
+            bundle.write(self.decisions_path, arcname=self.decisions_path.name)
+            bundle.write(parquet_path, arcname=parquet_path.name)
+        return self.decisions_path, parquet_path, self.bundle_path
 
 
 def create_app(dataset: MaskDataset) -> FastAPI:
@@ -609,19 +628,37 @@ def create_app(dataset: MaskDataset) -> FastAPI:
     def download_json() -> FileResponse:
         if dataset.read_only:
             raise HTTPException(status_code=400, detail="This mode does not have decisions JSON to download.")
-        cursor = dataset.decisions.get("cursor", {"image_index": 0, "mask_index": 0})
-        path = dataset.save(int(cursor.get("image_index", 0)), int(cursor.get("mask_index", 0)))
-        return FileResponse(path, filename=path.name, media_type="application/json")
+        image_index, mask_index = dataset.cursor_values()
+        _, _, path = dataset.export_bundle(image_index, mask_index)
+        return FileResponse(path, filename=path.name, media_type="application/zip")
 
     @app.post("/api/export")
-    def export() -> dict[str, Any]:
-        path = dataset.export_parquet()
-        return {"exported": True, "path": str(path)}
+    def export(request: SaveRequest | None = Body(default=None)) -> dict[str, Any]:
+        image_index, mask_index = dataset.cursor_values(request)
+        decisions_path, parquet_path, bundle_path = dataset.export_bundle(image_index, mask_index)
+        return {
+            "exported": True,
+            "decisions_path": str(decisions_path),
+            "parquet_path": str(parquet_path),
+            "bundle_path": str(bundle_path),
+            "download_url": "/api/download/bundle",
+            "state": dataset.state(),
+        }
 
     @app.get("/api/download/parquet")
     def download_parquet() -> FileResponse:
-        path = dataset.export_parquet()
-        return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+        image_index, mask_index = dataset.cursor_values()
+        _, _, path = dataset.export_bundle(image_index, mask_index)
+        return FileResponse(path, filename=path.name, media_type="application/zip")
+
+    @app.get("/api/download/bundle")
+    def download_bundle() -> FileResponse:
+        if dataset.read_only:
+            raise HTTPException(status_code=400, detail="This mode does not export review outputs.")
+        if not dataset.bundle_path.exists():
+            image_index, mask_index = dataset.cursor_values()
+            dataset.export_bundle(image_index, mask_index)
+        return FileResponse(dataset.bundle_path, filename=dataset.bundle_path.name, media_type="application/zip")
 
     @app.exception_handler(HTTPException)
     def http_exception_handler(_, exc: HTTPException) -> JSONResponse:

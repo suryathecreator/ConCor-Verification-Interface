@@ -4,8 +4,8 @@ let currentPayload = null;
 
 const el = {
   datasetSummary: document.getElementById("datasetSummary"),
+  actionHelp: document.getElementById("actionHelp"),
   saveButton: document.getElementById("saveButton"),
-  downloadJsonButton: document.getElementById("downloadJsonButton"),
   exportButton: document.getElementById("exportButton"),
   prevImageButton: document.getElementById("prevImageButton"),
   nextImageButton: document.getElementById("nextImageButton"),
@@ -94,8 +94,13 @@ function renderModeControls() {
   el.acceptButton.style.display = hidden;
   el.deleteButton.style.display = hidden;
   el.saveButton.style.display = hidden;
-  el.downloadJsonButton.style.display = hidden;
   el.exportButton.style.display = hidden;
+  if (state.read_only) {
+    el.actionHelp.textContent = "Read-only mode: flip through images and masks; edit, save, and export controls are disabled.";
+  } else {
+    el.actionHelp.textContent =
+      "Save JSON writes a checkpoint. Export + Download Bundle saves JSON first, writes the updated parquet, then downloads both files together.";
+  }
 }
 
 async function loadMask(imageIndex, maskIndex) {
@@ -228,9 +233,17 @@ async function exportParquet() {
     toast("This mode does not export a new parquet.");
     return;
   }
-  const result = await api("/api/export", { method: "POST", body: "{}" });
-  toast(`Exported ${result.path}`);
-  window.location.href = "/api/download/parquet";
+  const result = await api("/api/export", {
+    method: "POST",
+    body: JSON.stringify({
+      image_index: current.imageIndex,
+      mask_index: current.maskIndex,
+    }),
+  });
+  state = result.state;
+  renderSummary();
+  toast(`Saved JSON and exported bundle to ${result.bundle_path}`);
+  window.location.href = result.download_url;
 }
 
 el.prevImageButton.addEventListener("click", () => moveImage(-1));
@@ -240,9 +253,6 @@ el.nextMaskButton.addEventListener("click", () => moveMask(1));
 el.acceptButton.addEventListener("click", () => setDecision("accepted"));
 el.deleteButton.addEventListener("click", () => setDecision("deleted"));
 el.saveButton.addEventListener("click", saveJson);
-el.downloadJsonButton.addEventListener("click", () => {
-  window.location.href = "/api/download/json";
-});
 el.exportButton.addEventListener("click", exportParquet);
 
 window.addEventListener("keydown", (event) => {
