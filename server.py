@@ -6,6 +6,7 @@ import io
 import json
 import os
 import posixpath
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,24 +21,43 @@ from pydantic import BaseModel
 from PIL import Image
 
 
-INDEX_COLUMNS = [
-    "image_id",
-    "file_name",
-    "image_width",
-    "image_height",
-    "mask_rle_counts",
-    "mask_rle_height",
-    "mask_rle_width",
-    "mask_score",
-    "bbox",
-    "label",
-    "species",
-    "common_name",
-    "category",
-    "prompt_class",
-]
-
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+@dataclass(frozen=True)
+class ColumnConfig:
+    image_id: str = "image_id"
+    file_name: str = "file_name"
+    image_width: str = "image_width"
+    image_height: str = "image_height"
+    mask_rle_counts: str = "mask_rle_counts"
+    mask_rle_height: str = "mask_rle_height"
+    mask_rle_width: str = "mask_rle_width"
+    mask_score: str = "mask_score"
+    bbox: str = "bbox"
+    label: str = "label"
+    species: str = "species"
+    common_name: str = "common_name"
+    category: str = "category"
+    prompt_class: str = "prompt_class"
+
+    def canonical_to_source(self) -> dict[str, str]:
+        return {
+            "image_id": self.image_id,
+            "file_name": self.file_name,
+            "image_width": self.image_width,
+            "image_height": self.image_height,
+            "mask_rle_counts": self.mask_rle_counts,
+            "mask_rle_height": self.mask_rle_height,
+            "mask_rle_width": self.mask_rle_width,
+            "mask_score": self.mask_score,
+            "bbox": self.bbox,
+            "label": self.label,
+            "species": self.species,
+            "common_name": self.common_name,
+            "category": self.category,
+            "prompt_class": self.prompt_class,
+        }
 
 
 class DecisionRequest(BaseModel):
@@ -230,13 +250,21 @@ class ImageResolver:
 
 
 class MaskDataset:
-    def __init__(self, parquet_path: Path, image_root: Path, decisions_path: Path, exports_dir: Path):
+    def __init__(
+        self,
+        parquet_path: Path,
+        image_root: Path,
+        decisions_path: Path,
+        exports_dir: Path,
+        columns: ColumnConfig | None = None,
+    ):
         self.parquet_path = parquet_path.resolve()
         self.image_root = image_root.resolve()
         self.decisions_path = decisions_path
         self.exports_dir = exports_dir
         self.export_path = self.exports_dir / "updated_masks.parquet"
         self.parquet = pq.ParquetFile(self.parquet_path)
+        self.columns = columns or ColumnConfig()
         self.records: list[dict[str, Any]] = []
         self.images: list[dict[str, Any]] = []
         self.records_by_key: dict[str, dict[str, Any]] = {}
@@ -246,7 +274,12 @@ class MaskDataset:
 
     def _build_index(self) -> None:
         available = set(self.parquet.schema_arrow.names)
-        columns = [column for column in INDEX_COLUMNS if column in available]
+        self._validate_required_columns(available)
+        canonical_to_source = self.columns.canonical_to_source()
+        source_to_canonical = {
+            source: canonical for canonical, source in canonical_to_source.items() if source in available
+        }
+        columns = list(dict.fromkeys(source_to_canonical.keys()))
         image_lookup: dict[tuple[Any, Any], int] = {}
         row_offset = 0
 
@@ -254,7 +287,10 @@ class MaskDataset:
             table = self.parquet.read_row_group(group_index, columns=columns)
             rows = table.to_pylist()
             for local_index, row in enumerate(rows):
-                record = {column: jsonable(row.get(column)) for column in columns}
+                record = {
+                    canonical: jsonable(row.get(source))
+                    for source, canonical in source_to_canonical.items()
+                }
                 record["row_index"] = row_offset + local_index
                 record["file_name"] = normalize_relpath(record.get("file_name"))
                 record["key"] = mask_key(record)
@@ -282,6 +318,22 @@ class MaskDataset:
                 self.records_by_key[record["key"]] = record
             row_offset += self.parquet.metadata.row_group(group_index).num_rows
 
+    def _validate_required_columns(self, available: set[str]) -> None:
+        missing = []
+        if self.columns.mask_rle_counts not in available:
+            missing.append(f"mask RLE column '{self.columns.mask_rle_counts}'")
+        has_mask_dimensions = self.columns.mask_rle_height in available and self.columns.mask_rle_width in available
+        has_image_dimensions = self.columns.image_height in available and self.columns.image_width in available
+        if not has_mask_dimensions and not has_image_dimensions:
+            missing.append(
+                "either mask dimension columns "
+                f"'{self.columns.mask_rle_height}'/'{self.columns.mask_rle_width}' "
+                "or image dimension columns "
+                f"'{self.columns.image_height}'/'{self.columns.image_width}'"
+            )
+        if missing:
+            raise ValueError("Missing required parquet columns: " + "; ".join(missing))
+
     def _load_decisions(self) -> dict[str, Any]:
         if self.decisions_path.exists():
             with self.decisions_path.open("r", encoding="utf-8") as handle:
@@ -305,6 +357,7 @@ class MaskDataset:
             "image_root": str(self.image_root),
             "decisions_path": str(self.decisions_path),
             "export_path": str(self.export_path),
+            "columns": self.columns.canonical_to_source(),
             "rows": len(self.records),
             "images": len(self.images),
             "row_groups": self.parquet.metadata.num_row_groups,
@@ -504,6 +557,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image-root", default="data/images", help="Root folder containing unpacked images.")
     parser.add_argument("--decisions", default="edits/decisions.json", help="Path to the decisions JSON file.")
     parser.add_argument("--exports-dir", default="exports", help="Folder for exported parquet files.")
+    parser.add_argument("--file-name-column", default="file_name", help="Column containing image paths.")
+    parser.add_argument("--image-id-column", default="image_id", help="Column identifying image groups.")
+    parser.add_argument("--mask-rle-column", default="mask_rle_counts", help="Column containing COCO-style RLE masks.")
+    parser.add_argument("--mask-height-column", default="mask_rle_height", help="Column containing mask RLE height.")
+    parser.add_argument("--mask-width-column", default="mask_rle_width", help="Column containing mask RLE width.")
+    parser.add_argument("--image-height-column", default="image_height", help="Fallback image height column.")
+    parser.add_argument("--image-width-column", default="image_width", help="Fallback image width column.")
+    parser.add_argument("--mask-score-column", default="mask_score", help="Optional mask score column.")
+    parser.add_argument("--bbox-column", default="bbox", help="Optional bbox column.")
+    parser.add_argument("--label-column", default="label", help="Optional display label column.")
+    parser.add_argument("--species-column", default="species", help="Optional species column.")
+    parser.add_argument("--common-name-column", default="common_name", help="Optional common name column.")
     parser.add_argument("--host", default="127.0.0.1", help="Host for the local web server.")
     parser.add_argument("--port", type=int, default=8000, help="Port for the local web server.")
     return parser.parse_args()
@@ -516,6 +581,20 @@ def main() -> None:
         image_root=Path(args.image_root),
         decisions_path=Path(args.decisions),
         exports_dir=Path(args.exports_dir),
+        columns=ColumnConfig(
+            image_id=args.image_id_column,
+            file_name=args.file_name_column,
+            image_width=args.image_width_column,
+            image_height=args.image_height_column,
+            mask_rle_counts=args.mask_rle_column,
+            mask_rle_height=args.mask_height_column,
+            mask_rle_width=args.mask_width_column,
+            mask_score=args.mask_score_column,
+            bbox=args.bbox_column,
+            label=args.label_column,
+            species=args.species_column,
+            common_name=args.common_name_column,
+        ),
     )
     app = create_app(dataset)
     uvicorn.run(app, host=args.host, port=args.port)

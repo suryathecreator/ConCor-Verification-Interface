@@ -2,9 +2,77 @@
 
 A small CPU-only local web app for reviewing wildlife mask proposals from a parquet file, saving accept/delete decisions to JSON, resuming later, and exporting a filtered parquet with rejected masks removed.
 
+## Quickstart
+
+From the cloned repo root, put your parquet and unpacked images under `data/`, install the small CPU-only dependencies, and start the server:
+
+```bash
+/usr/bin/python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+mkdir -p data edits exports
+python server.py --parquet data/masks.parquet --image-root data/images --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000`.
+
+In the interface:
+
+- **Prev Image / Next Image** moves between images.
+- **Prev Mask / Next Mask** moves between mask proposals for the current image.
+- **Accept** marks the current mask as kept.
+- **Delete** marks the current mask as removed from the exported parquet.
+- **Save JSON** writes the current decisions to `edits/decisions.json`.
+- **Download JSON** saves first, then downloads the saved JSON.
+- **Export Parquet** uses the current in-memory decisions to write and download `exports/updated_masks.parquet`; it does not save the JSON by itself.
+
+The app does not autosave each accept/delete click to JSON. Decisions live in server memory until **Save JSON** or **Download JSON** writes `edits/decisions.json`. Use **Save JSON** periodically.
+
+Minimum parquet requirements:
+
+- A COCO-style RLE mask column, default `mask_rle_counts`.
+- Dimensions for rendering masks: either `mask_rle_height` + `mask_rle_width`, or fallback `image_height` + `image_width`.
+- An image path column, default `file_name`, if you want photos behind the overlay. Without it, masks can still render on a blank background.
+
+Decision keys are hashes. The required ingredient is the RLE mask value. The app also includes `image_id`, `file_name`, `bbox`, and `mask_score` when present, which makes keys more stable and unique. In practice, Snapshot Serengeti has all of these.
+
+If your parquet uses different column names, specify them in the CLI:
+
+```bash
+python server.py \
+  --parquet data/new_masks.parquet \
+  --image-root data/images \
+  --file-name-column image_path \
+  --image-id-column image_uuid \
+  --mask-rle-column segmentation_rle \
+  --mask-height-column mask_h \
+  --mask-width-column mask_w \
+  --image-height-column height \
+  --image-width-column width \
+  --mask-score-column confidence \
+  --bbox-column box \
+  --label-column class_name
+```
+
+Path rule: `--image-root` plus the row's image path should point to the real image.
+
+```text
+--image-root data/images
+file_name S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
+= data/images/S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
+```
+
+If the parquet path includes `images/`, point at the parent folder:
+
+```text
+--image-root data
+file_name images/S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
+= data/images/S5/H03/H03_R1/S5_H03_R1_IMAG0056.JPG
+```
+
 ## Overview
 
-The interface opens a `masks.parquet` file, groups masks by image, and lets you review one image and one mask at a time. For each mask, you can accept it or delete it. Decisions are held in memory until you click **Save JSON**, at which point the app writes `edits/decisions.json`. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions.
+The interface opens a `masks.parquet` file, groups masks by image, and lets you review one image and one mask at a time. For each mask, you can accept it or delete it. You can restart the app with the same parquet and JSON to resume from the stored cursor and see all previous decisions.
 
 The original parquet is never overwritten. When you export, the app writes a new parquet to `exports/updated_masks.parquet`; rows marked `deleted` are removed, while accepted and undecided masks remain unchanged.
 
@@ -54,17 +122,24 @@ For the current local debug setup, the image data comes from:
 
 The current Snapshot Serengeti image tree already uses parquet-compatible relative paths under `data/images/...`, so no filename changes are expected. If a future dataset is unpacked differently, point `--image-root` at the folder containing images. The app first tries exact relative paths, then recursively searches for path suffix matches, then tries basename matches for flat folders. If a basename appears more than once, the app marks that image ambiguous rather than guessing.
 
-## Expected Parquet Columns
+## Parquet Columns
 
-The app is built for parquet files with these key columns:
+The app uses canonical internal names, but you can map different parquet column names with CLI arguments.
+
+Required for mask overlays:
+
+- `mask_rle_counts`, or another column passed with `--mask-rle-column`.
+- `mask_rle_height` and `mask_rle_width`, or fallback `image_height` and `image_width`.
+
+Required for showing photos:
+
+- `file_name`, or another column passed with `--file-name-column`.
+
+Useful for grouping, display, and stable decision keys:
 
 - `image_id`
-- `file_name`
 - `image_width`
 - `image_height`
-- `mask_rle_counts`
-- `mask_rle_height`
-- `mask_rle_width`
 - `mask_score`
 - `bbox`
 - `label`
@@ -72,7 +147,15 @@ The app is built for parquet files with these key columns:
 - `common_name`
 - metadata columns such as `category`, `prompt_class`, `image_metadata`, and annotation metadata
 
-The app reads available columns and ignores optional columns that are missing. Mask overlays are generated from the COCO-style RLE stored in `mask_rle_counts`.
+The app reads available optional columns and ignores optional columns that are missing. Mask overlays are generated from the COCO-style RLE stored in the configured mask RLE column.
+
+For Snapshot Serengeti, no column mapping flags are needed because the parquet already uses the default names:
+
+```text
+image_id, file_name, image_width, image_height,
+mask_rle_counts, mask_rle_height, mask_rle_width,
+mask_score, bbox, label, species, common_name
+```
 
 ## Decision JSON
 
@@ -87,7 +170,7 @@ The JSON stores:
 - `source_parquet`: the parquet path used when the decisions were saved.
 - `updated_at`: the last save time.
 - `cursor`: the current image and mask index for resuming.
-- `decisions`: accept/delete decisions keyed by a stable hash derived from `image_id`, `file_name`, `mask_rle_counts`, `bbox`, and `mask_score`.
+- `decisions`: accept/delete decisions keyed by a stable hash derived from the canonical values for `image_id`, `file_name`, `mask_rle_counts`, `bbox`, and `mask_score`.
 
 Each mask decision records `accepted` or `deleted`, plus useful row and image metadata such as `row_index`, `image_id`, `file_name`, `mask_score`, `bbox`, `label`, `species`, and `common_name`.
 
@@ -145,6 +228,18 @@ python server.py --parquet data/masks.parquet --image-root data/images
 ```
 
 The images do not need to be flattened. The app walks `data/images` recursively when exact parquet paths do not resolve.
+
+If the new parquet uses non-default column names, pass the relevant mapping flags:
+
+```bash
+python server.py \
+  --parquet data/masks.parquet \
+  --image-root data/images \
+  --file-name-column image_path \
+  --mask-rle-column rle \
+  --mask-height-column rle_height \
+  --mask-width-column rle_width
+```
 
 ## Resume A Review
 
