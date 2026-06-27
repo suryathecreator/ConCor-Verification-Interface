@@ -386,19 +386,28 @@ class MaskDataset:
         kept_keys = original_by_key.keys() & exported_by_key.keys()
         removed_keys = original_by_key.keys() - exported_by_key.keys()
         added_keys = exported_by_key.keys() - original_by_key.keys()
-        records: list[dict[str, Any]] = []
+        removed_records: list[dict[str, Any]] = []
+        added_records: list[dict[str, Any]] = []
+        kept_records: list[dict[str, Any]] = []
 
         for record in self.records:
             diff_record = dict(record)
             diff_record["diff_status"] = "kept" if record["key"] in kept_keys else "removed"
             diff_record["diff_source"] = "original"
-            records.append(diff_record)
+            if diff_record["diff_status"] == "removed":
+                removed_records.append(diff_record)
+            else:
+                kept_records.append(diff_record)
 
-        for key in added_keys:
-            diff_record = dict(exported_by_key[key])
+        for record in exported_dataset.records:
+            if record["key"] not in added_keys:
+                continue
+            diff_record = dict(record)
             diff_record["diff_status"] = "added"
             diff_record["diff_source"] = "exported"
-            records.append(diff_record)
+            added_records.append(diff_record)
+
+        records = removed_records + added_records + kept_records
 
         self.mode = "diff"
         self.read_only = True

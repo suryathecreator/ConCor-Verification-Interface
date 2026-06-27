@@ -97,7 +97,10 @@ function renderModeControls() {
   el.saveButton.style.display = hidden;
   el.downloadJsonButton.style.display = hidden;
   el.exportButton.style.display = hidden;
-  if (state.read_only) {
+  if (state.mode === "diff") {
+    el.actionHelp.textContent =
+      "Diff mode is read-only. Removed and added masks are shown first, then kept masks; edit, save, and export controls are disabled.";
+  } else if (state.read_only) {
     el.actionHelp.textContent = "Read-only mode: flip through images and masks; edit, save, and export controls are disabled.";
   } else {
     el.actionHelp.textContent =

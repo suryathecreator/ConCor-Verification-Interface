@@ -82,6 +82,7 @@ python server.py \
 
 This starts read-only diff mode:
 
+- Diff mode shows changed masks first: **Removed** and **Added** masks appear before **Kept** masks.
 - **Kept** means the mask row exists in both parquets.
 - **Removed** means the mask row exists in the original parquet but not the exported parquet.
 - **Added** means the mask row exists in the exported parquet but not the original parquet.
@@ -234,6 +235,8 @@ python server.py \
 ```
 
 Diff mode compares masks using the same stable mask hash used by decision JSON: canonical `image_id`, `file_name`, `mask_rle_counts`, `bbox`, and `mask_score`. If `bbox` or `mask_score` are missing, the hash still works with the available values. The RLE value is the most important part.
+
+Diff mode orders the review queue so changed masks are shown first. Rows removed from the exported parquet appear first, rows added to the exported parquet appear next, and rows kept in both files appear after the changed masks.
 
 Diff statuses:
 
