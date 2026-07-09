@@ -1,6 +1,7 @@
 let state = null;
 let current = { imageIndex: 0, maskIndex: 0 };
 let currentPayload = null;
+let decisionInFlight = false;
 
 const el = {
   datasetSummary: document.getElementById("datasetSummary"),
@@ -195,25 +196,47 @@ async function moveMask(delta) {
   await loadMask(current.imageIndex, nextMask);
 }
 
-async function setDecision(decision) {
+async function moveToNextReviewItem() {
+  if (!currentPayload) return;
+  const nextMask = current.maskIndex + 1;
+  if (nextMask < currentPayload.image.mask_count) {
+    await loadMask(current.imageIndex, nextMask);
+    return;
+  }
+  const nextImage = current.imageIndex + 1;
+  if (nextImage < state.images) {
+    await loadMask(nextImage, 0);
+    return;
+  }
+  toast("No more masks to review.");
+}
+
+async function setDecision(decision, advance = false) {
   if (!currentPayload) return;
   if (state.read_only) {
     toast("This mode is read-only.");
     return;
   }
-  const entry = await api("/api/decision", {
-    method: "POST",
-    body: JSON.stringify({
-      key: currentPayload.mask.key,
-      decision,
-      image_index: current.imageIndex,
-      mask_index: current.maskIndex,
-    }),
-  });
-  currentPayload.mask.decision = entry;
-  renderDecision(entry.decision);
-  state = await api("/api/state");
-  renderSummary();
+  if (decisionInFlight) return;
+  decisionInFlight = true;
+  try {
+    const entry = await api("/api/decision", {
+      method: "POST",
+      body: JSON.stringify({
+        key: currentPayload.mask.key,
+        decision,
+        image_index: current.imageIndex,
+        mask_index: current.maskIndex,
+      }),
+    });
+    currentPayload.mask.decision = entry;
+    renderDecision(entry.decision);
+    state = await api("/api/state");
+    renderSummary();
+    if (advance) await moveToNextReviewItem();
+  } finally {
+    decisionInFlight = false;
+  }
 }
 
 async function saveJson() {
@@ -280,8 +303,20 @@ el.downloadJsonButton.addEventListener("click", downloadJson);
 el.exportButton.addEventListener("click", exportParquet);
 
 window.addEventListener("keydown", (event) => {
+  if (event.repeat) return;
+  if (event.target instanceof HTMLElement && ["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName)) {
+    return;
+  }
   if (event.key === "ArrowLeft") moveMask(-1);
   if (event.key === "ArrowRight") moveMask(1);
+  if (event.key === "1") {
+    event.preventDefault();
+    setDecision("accepted", true);
+  }
+  if (event.key === "2") {
+    event.preventDefault();
+    setDecision("deleted", true);
+  }
 });
 
 loadState().catch((error) => {

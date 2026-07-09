@@ -22,6 +22,8 @@ In the interface:
 - **Prev Mask / Next Mask** moves between mask proposals for the current image.
 - In editable review mode, **Accept** marks the current mask as kept.
 - In editable review mode, **Delete** marks the current mask as removed from the exported parquet.
+- In editable review mode, press `1` to accept the current mask and automatically advance to the next mask.
+- In editable review mode, press `2` to delete the current mask and automatically advance to the next mask.
 - In editable review mode, **Save JSON** writes the current decisions to `edits/decisions.json` as a local checkpoint.
 - In editable review mode, **Download JSON** saves first, then downloads only `decisions.json`.
 - In editable review mode, **Export + Download Bundle** first saves `edits/decisions.json`, then writes `exports/updated_masks.parquet`, then downloads `exports/review_outputs.zip` containing both files.
@@ -105,6 +107,7 @@ The original parquet is never overwritten. You can download just the current JSO
 - Navigate images.
 - Navigate masks within each image.
 - Accept or delete each mask.
+- Use keyboard fast review: `1` accepts and advances, `2` deletes and advances.
 - Revisit masks and see prior decisions.
 - Resume from an existing parquet plus JSON.
 - Save decisions to JSON checkpoints.
